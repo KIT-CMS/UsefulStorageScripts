@@ -54,6 +54,9 @@ ONLINE_LOCALITIES = {"DISK", "DISK_AND_TAPE"}
 
 # Grace period constants (defaults, can be overridden in config)
 DEFAULT_RELEASE_GRACE_PERIOD = 120  # seconds
+# Max paths per release POST: bounds the request body (a finalize-time tail
+# can be thousands of files) and keeps per-call bookkeeping granular.
+DEFAULT_RELEASE_BATCH_SIZE = 500
 
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 AUTH_ERROR_CODES = {401, 403}
@@ -74,12 +77,15 @@ _shutdown_requested = False
 def _handle_signal(signum, frame):
     global _shutdown_requested
     _shutdown_requested = True
-    logging.getLogger().info("Shutdown requested (signal %d), finishing current cycle…", signum)
+    logging.getLogger().info(
+        "Shutdown requested (signal %d), finishing current cycle…", signum
+    )
 
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+
 
 class Config:
     """Parses and holds all configuration from the .conf file and environment."""
@@ -96,22 +102,36 @@ class Config:
         self.batch_size = cp.getint("dcache", "batch_size", fallback=2000)
         self.disk_lifetime = cp.get("dcache", "disk_lifetime", fallback="P7D")
         self.poll_interval = cp.getint("dcache", "poll_interval", fallback=300)
-        self.archiveinfo_batch_size = cp.getint("dcache", "archiveinfo_batch_size", fallback=5000)
+        self.archiveinfo_batch_size = cp.getint(
+            "dcache", "archiveinfo_batch_size", fallback=5000
+        )
         self.auto_release = cp.getboolean("dcache", "auto_release", fallback=True)
-        self.release_grace_period = cp.getint("dcache", "release_grace_period",
-                                               fallback=DEFAULT_RELEASE_GRACE_PERIOD)
+        self.release_grace_period = cp.getint(
+            "dcache", "release_grace_period", fallback=DEFAULT_RELEASE_GRACE_PERIOD
+        )
+        self.release_batch_size = cp.getint(
+            "dcache", "release_batch_size", fallback=DEFAULT_RELEASE_BATCH_SIZE
+        )
 
         # [auth]
         self.proxy_cert = self._resolve_proxy(cp)
         self.ca_dir = self._resolve_ca_dir(cp)
-        self.proxy_lifetime_factor = cp.getfloat("auth", "proxy_lifetime_factor", fallback=2.0)
+        self.proxy_lifetime_factor = cp.getfloat(
+            "auth", "proxy_lifetime_factor", fallback=2.0
+        )
 
         # [files]
-        self.filelist = os.path.join(workdir, cp.get("files", "filelist", fallback="filelist.txt"))
-        self.state_file = os.path.join(workdir, cp.get("files", "state_file", fallback="stage_state.json"))
+        self.filelist = os.path.join(
+            workdir, cp.get("files", "filelist", fallback="filelist.txt")
+        )
+        self.state_file = os.path.join(
+            workdir, cp.get("files", "state_file", fallback="stage_state.json")
+        )
 
         # [logging]
-        self.log_file = os.path.join(workdir, cp.get("logging", "log_file", fallback="stage_files.log"))
+        self.log_file = os.path.join(
+            workdir, cp.get("logging", "log_file", fallback="stage_files.log")
+        )
 
     # -- helpers --
 
@@ -154,7 +174,10 @@ class Config:
 # Proxy certificate lifetime helpers
 # ---------------------------------------------------------------------------
 
-def _get_proxy_expiry(proxy_path: str, logger: logging.Logger) -> datetime.datetime | None:
+
+def _get_proxy_expiry(
+    proxy_path: str, logger: logging.Logger
+) -> datetime.datetime | None:
     """Read the expiry time (notAfter) from a PEM proxy certificate.
 
     Returns a timezone-aware UTC datetime, or None if parsing fails.
@@ -165,7 +188,9 @@ def _get_proxy_expiry(proxy_path: str, logger: logging.Logger) -> datetime.datet
         cert = x509.load_pem_x509_certificate(pem_data)
         return cert.not_valid_after_utc
     except Exception as exc:
-        logger.warning("Could not read proxy certificate expiry from %s: %s", proxy_path, exc)
+        logger.warning(
+            "Could not read proxy certificate expiry from %s: %s", proxy_path, exc
+        )
         return None
 
 
@@ -182,31 +207,36 @@ def _check_proxy_lifetime(cfg: Config, logger: logging.Logger) -> None:
     margin = cfg.proxy_lifetime_factor * cfg.poll_interval
 
     if remaining <= 0:
-        raise AuthError(
-            f"Proxy certificate has expired ({expiry.isoformat()})"
-        )
+        raise AuthError(f"Proxy certificate has expired ({expiry.isoformat()})")
     if remaining < margin:
         raise AuthError(
             f"Proxy expires in {int(remaining)}s, below safety margin of {int(margin)}s "
             f"(factor {cfg.proxy_lifetime_factor} × poll_interval {cfg.poll_interval}s). "
             f"Expiry: {expiry.isoformat()}"
         )
-    logger.info("Proxy certificate valid for %d more seconds (margin: %ds)", int(remaining), int(margin))
+    logger.info(
+        "Proxy certificate valid for %d more seconds (margin: %ds)",
+        int(remaining),
+        int(margin),
+    )
 
 
 # ---------------------------------------------------------------------------
 # HTTP client helpers
 # ---------------------------------------------------------------------------
 
+
 def _create_session(cfg: Config) -> http_requests.Session:
     """Create a requests.Session configured with X.509 proxy auth."""
     session = http_requests.Session()
     session.cert = (cfg.proxy_cert, cfg.proxy_cert)
     session.verify = cfg.ca_dir
-    session.headers.update({
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    })
+    session.headers.update(
+        {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+    )
     return session
 
 
@@ -231,12 +261,20 @@ def _request_with_retry(
                 return resp
             logger.warning(
                 "HTTP %d from %s %s (attempt %d/%d)",
-                resp.status_code, method.upper(), url, attempt, len(RETRY_DELAYS) + 1,
+                resp.status_code,
+                method.upper(),
+                url,
+                attempt,
+                len(RETRY_DELAYS) + 1,
             )
         except http_requests.RequestException as exc:
             logger.warning(
                 "Request error %s %s: %s (attempt %d/%d)",
-                method.upper(), url, exc, attempt, len(RETRY_DELAYS) + 1,
+                method.upper(),
+                url,
+                exc,
+                attempt,
+                len(RETRY_DELAYS) + 1,
             )
             last_exc = exc
         if delay:
@@ -251,6 +289,7 @@ def _request_with_retry(
 # ---------------------------------------------------------------------------
 # State management
 # ---------------------------------------------------------------------------
+
 
 def _new_state(total_files: int, pending: list[str]) -> dict:
     """Create a fresh state dict."""
@@ -331,7 +370,10 @@ def _recompute_summary(state: dict) -> None:
 # Phase implementations
 # ---------------------------------------------------------------------------
 
-def phase_archiveinfo(cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger) -> None:
+
+def phase_archiveinfo(
+    cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger
+) -> None:
     """Phase 2: pre-check file locality and skip already-online files."""
     pending = state["pending_files"]
     total = len(pending)
@@ -347,11 +389,17 @@ def phase_archiveinfo(cfg: Config, state: dict, session: http_requests.Session, 
             break
         batch = pending[i * batch_sz : (i + 1) * batch_sz]
         resp = _request_with_retry(
-            session, "POST", cfg.archiveinfo_url, logger,
+            session,
+            "POST",
+            cfg.archiveinfo_url,
+            logger,
             json={"paths": batch},
         )
         if resp.status_code != 200:
-            logger.warning("Archiveinfo returned HTTP %d, skipping pre-check for this batch", resp.status_code)
+            logger.warning(
+                "Archiveinfo returned HTTP %d, skipping pre-check for this batch",
+                resp.status_code,
+            )
             still_pending.extend(batch)
             continue
 
@@ -386,17 +434,25 @@ def phase_archiveinfo(cfg: Config, state: dict, session: http_requests.Session, 
     _save_state(state, cfg.state_file)
     logger.info(
         "Pre-check done: %d files already online (skipped), %d files need staging",
-        len(skipped), len(still_pending),
+        len(skipped),
+        len(still_pending),
     )
 
 
-def phase_submit(cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger) -> None:
+def phase_submit(
+    cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger
+) -> None:
     """Phase 3: submit stage requests in batches."""
     pending = state["pending_files"]
     batch_sz = cfg.batch_size
     n_batches = math.ceil(len(pending) / batch_sz) if pending else 0
 
-    logger.info("Submitting %d files in %d batch(es) of up to %d", len(pending), n_batches, batch_sz)
+    logger.info(
+        "Submitting %d files in %d batch(es) of up to %d",
+        len(pending),
+        n_batches,
+        batch_sz,
+    )
 
     submitted_count = 0
     while state["pending_files"] and not _shutdown_requested:
@@ -405,12 +461,19 @@ def phase_submit(cfg: Config, state: dict, session: http_requests.Session, logge
         files_payload = [{"path": p, "diskLifetime": cfg.disk_lifetime} for p in batch]
 
         resp = _request_with_retry(
-            session, "POST", cfg.stage_url, logger,
+            session,
+            "POST",
+            cfg.stage_url,
+            logger,
             json={"files": files_payload},
         )
 
         if resp.status_code != 201:
-            logger.error("Stage submit failed with HTTP %d: %s", resp.status_code, resp.text[:500])
+            logger.error(
+                "Stage submit failed with HTTP %d: %s",
+                resp.status_code,
+                resp.text[:500],
+            )
             break
 
         data = resp.json()
@@ -435,7 +498,10 @@ def phase_submit(cfg: Config, state: dict, session: http_requests.Session, logge
         _save_state(state, cfg.state_file)
         logger.info(
             "Submitted batch %d/%d: request %s with %d files",
-            submitted_count, n_batches, request_id, len(batch),
+            submitted_count,
+            n_batches,
+            request_id,
+            len(batch),
         )
 
     if not state["pending_files"]:
@@ -445,17 +511,21 @@ def phase_submit(cfg: Config, state: dict, session: http_requests.Session, logge
         logger.info("All batches submitted, entering staging/polling phase")
 
 
-def phase_poll_and_release(cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger) -> None:
+def phase_poll_and_release(
+    cfg: Config, state: dict, session: http_requests.Session, logger: logging.Logger
+) -> None:
     """Phase 4: poll request statuses and release completed files."""
     while not _shutdown_requested:
         _check_proxy_lifetime(cfg, logger)
 
         active_requests = [
-            rid for rid, rinfo in state["requests"].items()
+            rid
+            for rid, rinfo in state["requests"].items()
             if rinfo["state"] not in {"COMPLETED", "CANCELLED"}
         ]
 
         if not active_requests:
+            _final_release_pass(cfg, state, session, logger)
             _finalize(state, cfg, logger)
             return
 
@@ -471,16 +541,22 @@ def phase_poll_and_release(cfg: Config, state: dict, session: http_requests.Sess
         total_to_stage = state["total_files"] - s["skipped_online"]
         logger.info(
             "Progress: %d/%d completed (%d released), %d failed, %d in progress across %d active request(s)",
-            s["completed"], total_to_stage, s["released"],
-            s["failed"], s["in_progress"] + s["submitted"], len(active_requests),
+            s["completed"],
+            total_to_stage,
+            s["released"],
+            s["failed"],
+            s["in_progress"] + s["submitted"],
+            len(active_requests),
         )
 
         # Check if all done
         remaining_active = [
-            rid for rid, rinfo in state["requests"].items()
+            rid
+            for rid, rinfo in state["requests"].items()
             if rinfo["state"] not in {"COMPLETED", "CANCELLED"}
         ]
         if not remaining_active:
+            _final_release_pass(cfg, state, session, logger)
             _finalize(state, cfg, logger)
             return
 
@@ -489,14 +565,20 @@ def phase_poll_and_release(cfg: Config, state: dict, session: http_requests.Sess
 
 
 def _poll_single_request(
-    cfg: Config, state: dict, session: http_requests.Session,
-    logger: logging.Logger, request_id: str,
+    cfg: Config,
+    state: dict,
+    session: http_requests.Session,
+    logger: logging.Logger,
+    request_id: str,
 ) -> None:
     """Poll a single stage request and optionally release completed files."""
     rinfo = state["requests"][request_id]
 
     resp = _request_with_retry(
-        session, "GET", cfg.stage_status_url(request_id), logger,
+        session,
+        "GET",
+        cfg.stage_status_url(request_id),
+        logger,
     )
 
     if resp.status_code == 404:
@@ -506,7 +588,11 @@ def _poll_single_request(
         return
 
     if resp.status_code != 200:
-        logger.warning("Unexpected HTTP %d polling request %s, skipping this cycle", resp.status_code, request_id)
+        logger.warning(
+            "Unexpected HTTP %d polling request %s, skipping this cycle",
+            resp.status_code,
+            request_id,
+        )
         return
 
     data = resp.json()
@@ -525,14 +611,22 @@ def _poll_single_request(
         old_state = local["state"]
 
         # Map WLCG states
-        if remote_state in {FILE_COMPLETED, FILE_FAILED, FILE_CANCELLED, FILE_STARTED, FILE_SUBMITTED}:
+        if remote_state in {
+            FILE_COMPLETED,
+            FILE_FAILED,
+            FILE_CANCELLED,
+            FILE_STARTED,
+            FILE_SUBMITTED,
+        }:
             local["state"] = remote_state
         if error:
             local["error"] = error
 
         # Detect newly completed - record the completion time
         if local["state"] == FILE_COMPLETED and old_state != FILE_COMPLETED:
-            local["completed_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            local["completed_at"] = datetime.datetime.now().isoformat(
+                timespec="seconds"
+            )
             newly_completed_paths.append(path)
 
     # Check ALL completed files (not just newly completed) for release eligibility
@@ -543,7 +637,7 @@ def _poll_single_request(
         # Skip if not completed or already released
         if local["state"] != FILE_COMPLETED or local.get("released", False):
             continue
-        
+
         completed_at_str = local.get("completed_at")
         if completed_at_str:
             completed_at = datetime.datetime.fromisoformat(completed_at_str)
@@ -561,8 +655,7 @@ def _poll_single_request(
 
     # Check if this request is fully terminal
     all_terminal = all(
-        fi["state"] in TERMINAL_FILE_STATES
-        for fi in rinfo["files"].values()
+        fi["state"] in TERMINAL_FILE_STATES for fi in rinfo["files"].values()
     )
     if all_terminal:
         rinfo["state"] = "COMPLETED"
@@ -570,30 +663,145 @@ def _poll_single_request(
 
 
 def _release_files(
-    cfg: Config, session: http_requests.Session, logger: logging.Logger,
-    request_id: str, paths: list[str], rinfo: dict,
+    cfg: Config,
+    session: http_requests.Session,
+    logger: logging.Logger,
+    request_id: str,
+    paths: list[str],
+    rinfo: dict,
 ) -> None:
-    """Release (unpin) completed files for a given request."""
-    resp = _request_with_retry(
-        session, "POST", cfg.release_url(request_id), logger,
-        json={"paths": paths},
-    )
-    if resp.status_code == 200:
-        for p in paths:
-            if p in rinfo["files"]:
-                rinfo["files"][p]["released"] = True
-        logger.info("Released %d completed file(s) from request %s", len(paths), request_id)
-    else:
+    """Release (unpin) completed files for a given request.
+
+    Paths are posted in chunks of release_batch_size so a large finalize-time
+    tail cannot exceed server request limits, and so a failed chunk only
+    holds back its own files: each chunk returning HTTP 200 marks its paths
+    released; failed chunks stay unreleased (transient HTTP codes are
+    already retried with backoff by _request_with_retry) and are picked up
+    by the next poll cycle or run.
+    """
+    total = len(paths)
+    released = 0
+    for start in range(0, total, cfg.release_batch_size):
+        chunk = paths[start : start + cfg.release_batch_size]
+        resp = _request_with_retry(
+            session,
+            "POST",
+            cfg.release_url(request_id),
+            logger,
+            json={"paths": chunk},
+        )
+        if resp.status_code == 200:
+            for p in chunk:
+                if p in rinfo["files"]:
+                    rinfo["files"][p]["released"] = True
+            released += len(chunk)
+        else:
+            logger.warning(
+                "Release returned HTTP %d for request %s (%d file(s), chunk %d), "
+                "will retry on the next poll cycle or run",
+                resp.status_code,
+                request_id,
+                len(chunk),
+                start // cfg.release_batch_size + 1,
+            )
+    if released:
+        logger.info(
+            "Released %d completed file(s) from request %s", released, request_id
+        )
+    if released < total:
         logger.warning(
-            "Release returned HTTP %d for request %s (%d files), will retry next cycle",
-            resp.status_code, request_id, len(paths),
+            "Release incomplete for request %s: %d of %d file(s) remain unreleased",
+            request_id,
+            total - released,
+            total,
+        )
+
+
+def _final_release_pass(
+    cfg: Config,
+    state: dict,
+    session: http_requests.Session,
+    logger: logging.Logger,
+) -> None:
+    """Release every completed-but-unreleased file before the task ends.
+
+    A task's last poll cycle can complete files whose release grace period
+    has not elapsed yet; after finalization no further cycle runs (and a
+    resumed run used to exit at the terminal-state check), so those files
+    were stranded pinned forever. This pass waits out — never waives — the
+    grace period, bounded by release_grace_period itself, then releases
+    everything pending. Release failures are reported by _release_files and
+    simply remain for the next run of this script, which repeats the pass.
+    """
+    now = datetime.datetime.now()
+    pending = [
+        (
+            rid,
+            [
+                p
+                for p, fi in rinfo["files"].items()
+                if fi["state"] == FILE_COMPLETED and not fi.get("released", False)
+            ],
+        )
+        for rid, rinfo in state["requests"].items()
+    ]
+    pending = [(rid, paths) for rid, paths in pending if paths]
+    if not pending:
+        return
+
+    # Youngest pending completion decides the wait (files without a
+    # completion timestamp fall back to immediate release, matching the
+    # in-cycle behavior).
+    wait = 0.0
+    for rid, paths in pending:
+        for p in paths:
+            ts = state["requests"][rid]["files"][p].get("completed_at")
+            if ts:
+                age = (now - datetime.datetime.fromisoformat(ts)).total_seconds()
+                wait = max(wait, cfg.release_grace_period - age)
+
+    if wait > 0:
+        if _shutdown_requested:
+            return
+        logger.info(
+            "Final release pass: waiting %d s for the release grace period on %d completed file(s)",
+            int(wait) + 1,
+            sum(len(paths) for _, paths in pending),
+        )
+        _interruptible_sleep(int(wait) + 1)
+        if _shutdown_requested:
+            logger.info(
+                "Shutdown during final release pass - pending file(s) left for the next run"
+            )
+            return
+
+    for rid, paths in pending:
+        _release_files(cfg, session, logger, rid, paths, state["requests"][rid])
+        # Persist after each request so a crash mid-pass cannot lose the
+        # released flags of already-processed requests.
+        _recompute_summary(state)
+        _save_state(state, cfg.state_file)
+
+    remaining = sum(
+        1
+        for rinfo in state["requests"].values()
+        for fi in rinfo["files"].values()
+        if fi["state"] == FILE_COMPLETED and not fi.get("released", False)
+    )
+    if remaining:
+        logger.warning(
+            "Final release pass left %d file(s) unreleased - they will be retried "
+            "on the next run of this script",
+            remaining,
         )
 
 
 def _finalize(state: dict, cfg: Config, logger: logging.Logger) -> None:
     """Set final overall state and save."""
     has_failures = state["summary"]["failed"] > 0
-    state["overall_state"] = OVERALL_COMPLETED_WITH_ERRORS if has_failures else OVERALL_COMPLETED
+    state["overall_state"] = (
+        OVERALL_COMPLETED_WITH_ERRORS if has_failures else OVERALL_COMPLETED
+    )
     _recompute_summary(state)
     _save_state(state, cfg.state_file)
 
@@ -601,10 +809,17 @@ def _finalize(state: dict, cfg: Config, logger: logging.Logger) -> None:
     total = state["total_files"]
     logger.info(
         "Staging complete — total: %d, skipped (online): %d, completed: %d (%d released), failed: %d",
-        total, s["skipped_online"], s["completed"], s["released"], s["failed"],
+        total,
+        s["skipped_online"],
+        s["completed"],
+        s["released"],
+        s["failed"],
     )
     if has_failures:
-        logger.warning("Finished with errors — see state file for per-file details: %s", cfg.state_file)
+        logger.warning(
+            "Finished with errors — see state file for per-file details: %s",
+            cfg.state_file,
+        )
 
 
 def _interruptible_sleep(seconds: int) -> None:
@@ -618,6 +833,7 @@ def _interruptible_sleep(seconds: int) -> None:
 # ---------------------------------------------------------------------------
 # Logging setup
 # ---------------------------------------------------------------------------
+
 
 def setup_logging(cfg: Config) -> logging.Logger:
     """Configure dual-output logging (stdout + file)."""
@@ -645,6 +861,7 @@ def setup_logging(cfg: Config) -> logging.Logger:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -689,7 +906,9 @@ def main() -> None:
     # Load or initialize state
     if os.path.isfile(cfg.state_file):
         state = _load_state(cfg.state_file)
-        logger.info("Resumed from state file (overall_state=%s)", state["overall_state"])
+        logger.info(
+            "Resumed from state file (overall_state=%s)", state["overall_state"]
+        )
     else:
         if not os.path.isfile(cfg.filelist):
             raise SystemExit(f"File list not found: {cfg.filelist}")
@@ -701,9 +920,39 @@ def main() -> None:
         _save_state(state, cfg.state_file)
         logger.info("Initialized new staging task with %d files", len(files))
 
-    # Already finished?
+    # Already finished? Even then, catch the release tail: files that completed
+    # in the task's last poll cycle are still inside release_grace_period when
+    # _finalize runs, and files completed remotely afterwards (e.g. dCache
+    # 'request retry failed') are not yet known locally. Poll each request
+    # once, wait out the grace period and release everything pending. The task
+    # stays terminal; a failed release simply remains for the next run.
     if state["overall_state"] in {OVERALL_COMPLETED, OVERALL_COMPLETED_WITH_ERRORS}:
         logger.info("Task already in terminal state: %s", state["overall_state"])
+        try:
+            for rid in list(state["requests"]):
+                _poll_single_request(cfg, state, session, logger, rid)
+            _final_release_pass(cfg, state, session, logger)
+            _recompute_summary(state)
+            _save_state(state, cfg.state_file)
+            s = state["summary"]
+            logger.info(
+                "Terminal state: %d/%d completed (%d released), %d failed",
+                s["completed"],
+                state["total_files"],
+                s["released"],
+                s["failed"],
+            )
+        except AuthError as exc:
+            logger.error(
+                "Authentication failure during terminal release sweep: %s", exc
+            )
+            logger.error(
+                "Renew the proxy certificate and re-run this script to release the remaining file(s)."
+            )
+        except Exception as exc:
+            logger.warning(
+                "Terminal release sweep failed (%s); re-run this script to retry", exc
+            )
         return
 
     try:
@@ -731,7 +980,9 @@ def main() -> None:
 
     except AuthError as exc:
         logger.error("Authentication failure: %s", exc)
-        logger.error("Saving state and shutting down — renew your proxy certificate and restart.")
+        logger.error(
+            "Saving state and shutting down — renew your proxy certificate and restart."
+        )
         state["stopped_reason"] = "auth_error"
         state["stopped_at"] = datetime.datetime.now().isoformat(timespec="seconds")
         _recompute_summary(state)
