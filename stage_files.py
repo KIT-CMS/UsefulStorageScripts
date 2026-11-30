@@ -564,6 +564,13 @@ def phase_poll_and_release(
         _interruptible_sleep(cfg.poll_interval)
 
 
+def _epoch_ms_to_iso(epoch_ms: int) -> str:
+    """Convert a WLCG API epoch-milliseconds timestamp to local ISO time."""
+    return datetime.datetime.fromtimestamp(epoch_ms / 1000.0).isoformat(
+        timespec="seconds"
+    )
+
+
 def _poll_single_request(
     cfg: Config,
     state: dict,
@@ -603,6 +610,8 @@ def _poll_single_request(
         path = file_entry.get("path", "")
         remote_state = file_entry.get("state", "")
         error = file_entry.get("error")
+        started_at_ms = file_entry.get("startedAt")
+        finished_at_ms = file_entry.get("finishedAt")
 
         if path not in rinfo["files"]:
             continue
@@ -621,6 +630,17 @@ def _poll_single_request(
             local["state"] = remote_state
         if error:
             local["error"] = error
+
+        # Record the bulk service's own timestamps for this file (WLCG TAPE
+        # API fields, already present in every status response).  finishedAt
+        # is dCache's time of the file's final target state transition (the
+        # server-side completion time); startedAt is when bulk began
+        # processing the file.  Captured before any release is issued, so
+        # later request-level updates cannot overwrite the recorded value.
+        if started_at_ms and "dcache_started_at" not in local:
+            local["dcache_started_at"] = _epoch_ms_to_iso(started_at_ms)
+        if finished_at_ms and "dcache_finished_at" not in local:
+            local["dcache_finished_at"] = _epoch_ms_to_iso(finished_at_ms)
 
         # Detect newly completed - record the completion time
         if local["state"] == FILE_COMPLETED and old_state != FILE_COMPLETED:
